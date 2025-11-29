@@ -1,0 +1,144 @@
+import streamlit as st
+import pandas as pd
+import ast
+import requests
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+
+@st.cache_data
+def load_and_merge_data():
+    """Load and merge movies + credits data"""
+
+    movies_path  = r"C:\Users\sanja\Downloads\vcodez\tmdb_5000_movies.csv"
+    credits_path = r"C:\Users\sanja\Downloads\vcodez\credits.csv"
+
+    # ---- MOVIES ----
+    movies = pd.read_csv(movies_path)
+
+    # movies file has 'id', not 'movie_id' → rename it
+    movies = movies.rename(columns={'id': 'movie_id'})
+
+    # keep only needed columns
+    movies = movies[['movie_id', 'title', 'overview']].dropna()
+    movies['overview'] = movies['overview'].fillna('')
+
+    # ---- CREDITS ----
+    credits = pd.read_csv(credits_path)
+
+    # credits file has 'id' as movie id → rename it to movie_id too
+    credits = credits.rename(columns={'id': 'movie_id'})
+
+    # merge on movie_id
+    merged = movies.merge(credits, on='movie_id', how='left')
+
+    merged['top_cast'] = merged['cast'].apply(lambda x: extract_top_cast(x))
+    merged['director'] = merged['crew'].apply(extract_director)
+    merged['keywords'] = (
+        merged['overview'].fillna('') + ' ' +
+        merged['top_cast'].fillna('') + ' ' +
+        merged['director'].fillna('')
+    )
+
+    return merged[['movie_id', 'title', 'overview', 'keywords', 'top_cast', 'director']]
+
+def extract_top_cast(cast_json):
+    try:
+        cast = ast.literal_eval(cast_json)
+        names = [c['name'] for c in cast[:3] if 'name' in c]
+        return ' '.join(names)
+    except:
+        return ''
+
+def extract_director(crew_json):
+    try:
+        crew = ast.literal_eval(crew_json)
+        directors = [c['name'] for c in crew if c.get('job') == 'Director']
+        return directors[0] if directors else ''
+    except:
+        return ''
+
+@st.cache_data
+def create_similarity_matrix(movies):
+    tfidf = TfidfVectorizer(stop_words='english', max_features=5000)
+    tfidf_matrix = tfidf.fit_transform(movies['keywords'])
+    cosine_sim = cosine_similarity(tfidf_matrix, tfidf_matrix)
+    return cosine_sim, tfidf
+
+def fetch_poster(movie_id, api_key):
+    try:
+        url = f"https://api.themoviedb.org/3/movie/{movie_id}?api_key={api_key}&language=en-US"
+        response = requests.get(url)
+        data = response.json()
+        poster_path = data.get('poster_path')
+        return f"https://image.tmdb.org/t/p/w500{poster_path}" if poster_path else None
+    except:
+        return None
+
+def recommend_movies(title, cosine_sim, movies, api_key, num_recs=10):
+    idx = movies[movies['title'] == title].index[0]
+    sim_scores = list(enumerate(cosine_sim[idx]))
+    sim_scores = sorted(sim_scores, key=lambda x: x[1], reverse=True)[1:num_recs+1]
+    rec_indices = [i[0] for i in sim_scores]
+    rec_movies = movies.iloc[rec_indices].copy()
+
+    for i, row in rec_movies.iterrows():
+        poster = fetch_poster(row['movie_id'], api_key)
+        rec_movies.at[i, 'poster'] = poster
+
+    return rec_movies
+
+# ============== STREAMLIT APP ==============
+
+st.set_page_config(page_title="Movie Recommender", layout="wide")
+st.title("🎬 Enhanced Movie Recommendation System")
+st.markdown("TF-IDF + Cosine Similarity on overviews + cast + director")
+
+API_KEY = st.text_input(
+    "Enter your TMDB API Key:",
+    type="password",
+    help="Get free key from https://www.themoviedb.org/settings/api"
+)
+
+if API_KEY:
+    with st.spinner("Loading movies + credits data..."):
+        movies_df = load_and_merge_data()
+
+    st.success(f"Loaded {len(movies_df):,d} movies with cast/director data!")
+
+    with st.spinner("Computing similarity matrix..."):
+        cosine_sim, tfidf = create_similarity_matrix(movies_df)
+
+    selected_movie = st.selectbox("Choose a movie:", movies_df['title'].values)
+
+    if st.button("Get Top 10 Recommendations"):
+        with st.spinner("Fetching posters..."):
+            recs = recommend_movies(selected_movie, cosine_sim, movies_df, API_KEY)
+
+        selected_rec = movies_df[movies_df['title'] == selected_movie].iloc[0]
+        col1, col2, col3 = st.columns([1, 1, 2])
+        with col1:
+            st.metric("Top Cast", (selected_rec['top_cast'] or '')[:50] + '...')
+        with col2:
+            st.metric("Director", selected_rec['director'])
+        with col3:
+            poster = fetch_poster(selected_rec['movie_id'], API_KEY)
+            if poster:
+                st.image(poster, caption=selected_rec['title'], use_column_width=True)
+
+        st.subheader(f"Top 10 Recommendations for {selected_movie}")
+        for _, rec in recs.iterrows():
+            col1, col2 = st.columns([1, 4])
+            with col1:
+                if rec['poster']:
+                    st.image(rec['poster'], use_column_width=True)
+                else:
+                    st.write("No poster")
+            with col2:
+                st.markdown(f"### {rec['title']}")
+                st.markdown(f"**Stars:** {(rec['top_cast'] or '')[:60]}...")
+                st.markdown(f"**Director:** {rec['director']}")
+                overview = rec['overview'] or ''
+                st.markdown(overview[:200] + "..." if len(overview) > 200 else overview)
+            st.markdown("---")
+else:
+    st.warning("Please enter your TMDB API key to start!")
